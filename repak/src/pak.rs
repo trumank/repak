@@ -431,12 +431,15 @@ impl Pak {
                 None
             };
 
-            // Left in for potential desire to verify full directory index hashes.
-            let full_directory_index = if index.read_u32::<LE>()? != 0 {
+            let mut directories = BTreeMap::new();
+            let mut read_directory = |index: &mut io::Cursor<Vec<u8>>| -> Result<(), Error> {
                 let full_directory_index_offset = index.read_u64::<LE>()?;
                 let full_directory_index_size = index.read_u64::<LE>()?;
                 let _full_directory_index_hash = index.read_len(20)?;
 
+                if !directories.is_empty() {
+                    return Ok(());
+                }
                 reader.seek(io::SeekFrom::Start(full_directory_index_offset))?;
                 #[allow(unused_mut)]
                 let mut full_directory_index =
@@ -452,7 +455,6 @@ impl Pak {
                 let mut fdi = io::Cursor::new(full_directory_index);
 
                 let dir_count = fdi.read_u32::<LE>()? as usize;
-                let mut directories = BTreeMap::new();
                 for _ in 0..dir_count {
                     let dir_name = fdi.read_string()?;
                     let file_count = fdi.read_u32::<LE>()? as usize;
@@ -463,11 +465,29 @@ impl Pak {
                     }
                     directories.insert(dir_name, files);
                 }
-                Some(directories)
-            } else {
-                None
+                Ok(())
             };
-            let size = index.read_u32::<LE>()? as usize;
+
+            if index.read_u32::<LE>()? != 0 {
+                read_directory(&mut index)?;
+            }
+            let mut size = index.read_u32::<LE>()? as usize;
+            // The Division Resurgence inserts a second directory descriptor here.
+            // Its presence flag (1) cannot be a valid encoded entry buffer size.
+            if version == Version::V12 && size == 1 {
+                read_directory(&mut index)?;
+                size = index.read_u32::<LE>()? as usize;
+            } else if version == Version::V12
+                && size == 0
+                && directories
+                    .values()
+                    .flatten()
+                    .any(|(_, &offset)| offset >= 0)
+            {
+                // Encoded offsets require a nonempty buffer, so zero was the absent directory flag.
+                size = index.read_u32::<LE>()? as usize;
+            }
+            let full_directory_index = (!directories.is_empty()).then_some(directories);
             let encoded_entries = index.read_len(size)?;
 
             let non_encoded_entry_count = index.read_u32::<LE>()? as usize;
